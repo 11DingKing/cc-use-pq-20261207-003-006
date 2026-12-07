@@ -3,6 +3,7 @@ import { device, deviceIdentity } from '../identity/devices.js';
 import { batchView, batch } from '../custody/batches.js';
 import { verify, verifyBinding, sign } from '../identity/keys.js';
 import { subjectEvents, chain } from './ledger.js';
+import { recoveryEvidenceView } from '../recovery/cases.js';
 
 function auditor(actor) {
   requireThat(['admin','auditor'].includes(actor.role),403,'ROLE_MISMATCH');
@@ -15,23 +16,50 @@ function lookupKey(ctx,id) {
 }
 
 export function activationArchive(ctx,actor,input) {
-  fields(input,['serial']);
+  requireThat(input && typeof input==='object' && !Array.isArray(input),400,'OBJECT_REQUIRED');
   auditor(actor);
-  const item=device(ctx,input.serial);
-  const stored=ctx.db.get('SELECT * FROM activations WHERE id=?',item.activation);
-  requireThat(stored,404,'ACTIVATION_UNKNOWN');
+  const serial=input.serial;
+  requireThat(typeof serial==='string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u.test(serial),
+    422,'INVALID_SERIAL');
+  const item=device(ctx,serial);
+  let stored;
+  const activationId=input.activation ?? input.activationId;
+  const periodRaw=input.period ?? input.periodIndex ?? input.ordinal ?? input.generation;
+  if(activationId!==undefined && activationId!==null){
+    requireThat(typeof activationId==='string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u.test(activationId),
+      422,'INVALID_ACTIVATION');
+    stored=ctx.db.get('SELECT * FROM activations WHERE id=? AND serial=?',activationId,serial);
+    requireThat(stored,404,'ACTIVATION_UNKNOWN');
+  }else if(periodRaw!==undefined && periodRaw!==null){
+    const period=integer(periodRaw,'PERIOD',1,100000);
+    stored=ctx.db.get('SELECT * FROM activations WHERE serial=? AND period=?',serial,period);
+    requireThat(stored,404,'ACTIVATION_UNKNOWN');
+  }else{
+    stored=ctx.db.get('SELECT * FROM activations WHERE id=?',item.activation);
+    if(!stored){
+      // During the gap after recovery completion and before the next claim the
+      // device pointer is empty; default to the most recent ownership period.
+      stored=ctx.db.get('SELECT * FROM activations WHERE serial=? ORDER BY period DESC, activated_at DESC, id DESC LIMIT 1',
+        serial);
+    }
+    requireThat(stored,404,'ACTIVATION_UNKNOWN');
+  }
   const shipment=batchView(batch(ctx,item.batch));
   const ownerKey=lookupKey(ctx,stored.owner);
   const registration=JSON.parse(item.registration);
   const customerProof=JSON.parse(stored.customer_proof);
   const deviceProof=JSON.parse(stored.device_proof);
+  const recoveryRow=ctx.db.get('SELECT * FROM recoveries WHERE serial=? AND period=?',
+    item.serial,stored.period);
   return {
+    period:stored.period,
     identity:deviceIdentity(item),registration,shipment,ownerKey,
     factoryKey:lookupKey(ctx,shipment.factory),channelKey:lookupKey(ctx,shipment.channel),
     certificates:{
       activation:JSON.parse(stored.certificate),
       customerProof,deviceProof
-    }
+    },
+    recovery:recoveryRow?recoveryEvidenceView(recoveryRow):null
   };
 }
 
@@ -66,8 +94,10 @@ export function verifyShipment(record,authority,trust) {
 }
 
 export function verifyActivation(archive,authority,trust) {
-  fields(archive,['identity','registration','shipment','ownerKey','factoryKey','channelKey','certificates']);
+  fields(archive,['identity','registration','shipment','ownerKey','factoryKey','channelKey','certificates'],
+    ['period','recovery']);
   const identity=archive.identity;
+  const period=archive.period ?? 1;
   const {challenge,proof,at}=archive.registration;
   requireThat(challenge.purpose==='register'&&challenge.subject===identity.serial&&challenge.actor===identity.factory,
     409,'REGISTRATION_SCOPE');
@@ -91,7 +121,8 @@ export function verifyActivation(archive,authority,trust) {
     'challenge','ownerKey','deviceKey','customerProof','deviceProof']);
   requireThat(claim.ownerKey===trust.ownerKey&&claim.deviceKey===identity.publicKey&&
     claim.serial===identity.serial&&claim.channel===manifest.channel&&claim.market===identity.market&&
-    claim.batch===manifest.id&&claim.generation===1,409,'ACTIVATION_IDENTITY');
+    claim.batch===manifest.id&&Number.isSafeInteger(claim.generation)&&claim.generation>=1,
+    409,'ACTIVATION_IDENTITY');
   requireThat(claim.customerProof===sha(customerProof)&&claim.deviceProof===sha(deviceProof),
     409,'ACTIVATION_PROOF_DIGEST');
   const ownerChallenge=verify(trust.ownerKey,'owner-activation',customerProof);
@@ -101,7 +132,7 @@ export function verifyActivation(archive,authority,trust) {
   match(ownerChallenge.binding,{serial:claim.serial,owner:claim.owner,channel:claim.channel,
     invitation:claim.invitation,generation:claim.generation,market:claim.market,batch:claim.batch},'ACTIVATION_SCOPE');
   integer(claim.at,'ACTIVATION_TIME',Math.max(ownerChallenge.issued,received.receivedAt),ownerChallenge.expires-1);
-  return {serial:claim.serial,owner:claim.owner,activation:claim.id,at:claim.at,
+  return {serial:claim.serial,owner:claim.owner,activation:claim.id,period,at:claim.at,
     status:'historically_verified'};
 }
 

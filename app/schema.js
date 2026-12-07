@@ -79,19 +79,22 @@ CREATE TABLE invitations (
   expires INTEGER NOT NULL,
   cancelled_at INTEGER,
   claimed_at INTEGER,
-  activation TEXT REFERENCES activations(id)
+  activation TEXT REFERENCES activations(id),
+  period INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX invitations_serial ON invitations(serial,expires);
 CREATE TABLE activations (
   id TEXT PRIMARY KEY,
-  serial TEXT NOT NULL UNIQUE REFERENCES devices(serial),
+  serial TEXT NOT NULL REFERENCES devices(serial),
+  period INTEGER NOT NULL DEFAULT 1,
   owner TEXT NOT NULL REFERENCES people(id),
   invitation TEXT NOT NULL UNIQUE REFERENCES invitations(id),
   challenge TEXT NOT NULL UNIQUE REFERENCES challenges(id),
   customer_proof TEXT NOT NULL,
   device_proof TEXT NOT NULL,
   certificate TEXT NOT NULL,
-  activated_at INTEGER NOT NULL
+  activated_at INTEGER NOT NULL,
+  UNIQUE(serial,period)
 );
 CREATE TABLE service_cases (
   id TEXT PRIMARY KEY,
@@ -128,6 +131,37 @@ CREATE TABLE access_reads (
   response TEXT NOT NULL,
   PRIMARY KEY(session,request)
 );
+CREATE TABLE recoveries (
+  id TEXT PRIMARY KEY,
+  serial TEXT NOT NULL REFERENCES devices(serial),
+  channel TEXT NOT NULL REFERENCES people(id),
+  owner TEXT NOT NULL REFERENCES people(id),
+  period INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','completed','cancelled')),
+  opened_at INTEGER NOT NULL,
+  received_at INTEGER,
+  physical_qualified_at INTEGER,
+  physical_note TEXT,
+  physical_proof TEXT,
+  released_at INTEGER,
+  release_envelope TEXT,
+  release_digest TEXT,
+  release_ref TEXT,
+  cleaned_at INTEGER,
+  cleanup_note TEXT,
+  cleanup_digest TEXT,
+  cleanup_proof TEXT,
+  completed_at INTEGER,
+  certificate TEXT,
+  cancelled_at INTEGER,
+  cancel_reason TEXT
+);
+CREATE INDEX recoveries_serial_state ON recoveries(serial,state);
+CREATE INDEX recoveries_release_digest ON recoveries(release_digest);
+-- At most one completed closure per ownership period; cancelled attempts may
+-- coexist with a later formal matter for the same period.
+CREATE UNIQUE INDEX recovery_completed_period ON recoveries(serial,period) WHERE state='completed';
 CREATE TABLE events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   at INTEGER NOT NULL,
@@ -138,5 +172,64 @@ CREATE TABLE events (
   previous TEXT NOT NULL,
   mac TEXT NOT NULL UNIQUE
 );
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 `;
+
+// Upgrades a version-1 database (single activation per serial) to the
+// two-ownership-period model used by formal device recovery.
+export function migrateV1ToV2(inner) {
+  inner.exec(`
+BEGIN IMMEDIATE;
+CREATE TABLE activations_v2 (
+  id TEXT PRIMARY KEY,
+  serial TEXT NOT NULL REFERENCES devices(serial),
+  period INTEGER NOT NULL DEFAULT 1,
+  owner TEXT NOT NULL REFERENCES people(id),
+  invitation TEXT NOT NULL UNIQUE REFERENCES invitations(id),
+  challenge TEXT NOT NULL UNIQUE REFERENCES challenges(id),
+  customer_proof TEXT NOT NULL,
+  device_proof TEXT NOT NULL,
+  certificate TEXT NOT NULL,
+  activated_at INTEGER NOT NULL,
+  UNIQUE(serial,period)
+);
+INSERT INTO activations_v2
+  (id,serial,period,owner,invitation,challenge,customer_proof,device_proof,certificate,activated_at)
+SELECT id,serial,1,owner,invitation,challenge,customer_proof,device_proof,certificate,activated_at
+FROM activations;
+DROP TABLE activations;
+ALTER TABLE activations_v2 RENAME TO activations;
+ALTER TABLE invitations ADD COLUMN period INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE recoveries (
+  id TEXT PRIMARY KEY,
+  serial TEXT NOT NULL REFERENCES devices(serial),
+  channel TEXT NOT NULL REFERENCES people(id),
+  owner TEXT NOT NULL REFERENCES people(id),
+  period INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','completed','cancelled')),
+  opened_at INTEGER NOT NULL,
+  received_at INTEGER,
+  physical_qualified_at INTEGER,
+  physical_note TEXT,
+  physical_proof TEXT,
+  released_at INTEGER,
+  release_envelope TEXT,
+  release_digest TEXT,
+  release_ref TEXT,
+  cleaned_at INTEGER,
+  cleanup_note TEXT,
+  cleanup_digest TEXT,
+  cleanup_proof TEXT,
+  completed_at INTEGER,
+  certificate TEXT,
+  cancelled_at INTEGER,
+  cancel_reason TEXT
+);
+CREATE INDEX recoveries_serial_state ON recoveries(serial,state);
+CREATE INDEX recoveries_release_digest ON recoveries(release_digest);
+CREATE UNIQUE INDEX recovery_completed_period ON recoveries(serial,period) WHERE state='completed';
+PRAGMA user_version=2;
+COMMIT;
+`);
+}

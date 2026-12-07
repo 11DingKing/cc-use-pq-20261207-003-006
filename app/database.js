@@ -1,14 +1,26 @@
 import { DatabaseSync } from 'node:sqlite';
-import { schema } from './schema.js';
+import { schema, migrateV1ToV2 } from './schema.js';
 import { sha, requireThat } from '../identity/format.js';
 
 export function openDatabase(path, authority, auditKey, admin, at) {
   const inner = new DatabaseSync(path);
-  inner.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;');
-  inner.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE');
+  inner.exec('PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;');
+  const {user_version: version} = inner.prepare('PRAGMA user_version').get();
+  requireThat(version===0 || version===1 || version===2, 500, 'DATABASE_VERSION');
+  if (version===1) {
+    // Rebuilding the activations table needs foreign_keys off outside a
+    // transaction; the migration itself is atomic.
+    try {
+      inner.exec('PRAGMA foreign_keys=OFF;');
+      migrateV1ToV2(inner);
+      inner.exec('PRAGMA foreign_keys=ON;');
+    } catch (error) {
+      inner.close();
+      throw error;
+    }
+  }
+  inner.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; BEGIN IMMEDIATE');
   try {
-    const {user_version: version} = inner.prepare('PRAGMA user_version').get();
-    requireThat(version===0 || version===1, 500, 'DATABASE_VERSION');
     if (version===0) {
       inner.exec(schema);
       const put = inner.prepare('INSERT INTO settings VALUES (?,?)');

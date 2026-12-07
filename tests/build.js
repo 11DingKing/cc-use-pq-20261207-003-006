@@ -13,6 +13,6 @@ function scan(path){
     }
   }
 }
-for(const dir of ['identity','custody','ownership','access','evidence','app','tests']){
+for(const dir of ['identity','custody','ownership','access','recovery','evidence','app','tests']){
   scan(dir);
 }

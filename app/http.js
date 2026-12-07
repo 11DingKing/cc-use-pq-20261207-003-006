@@ -50,6 +50,7 @@ export function server(app){
       if(error instanceof DomainError){
         reply(response,error.status,{error:error.code});
       }else{
+        console.error('harbor request failed:', error);
         reply(response,500,{error:'INTERNAL_ERROR'});
       }
     }

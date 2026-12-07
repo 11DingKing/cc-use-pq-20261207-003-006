@@ -38,6 +38,24 @@ export function sessionProof(key,challenge,role,expected){
   return sign(key,role==='owner'?'owner-session':'device-session',challenge);
 }
 
+// Recovery evidence statements. The release consent is signed by the original
+// owner; the physical receipt and cleanup attestation are signed by the
+// channel holding the recovered device.
+export function recoveryReleaseProof(key,body){
+  requireThat(body&&body.serial,422,'LOCAL_RECOVERY_RELEASE_SCOPE');
+  return sign(key,'recovery-release',body);
+}
+
+export function recoveryReceiveProof(key,body){
+  requireThat(body&&body.serial,422,'LOCAL_RECOVERY_RECEIVE_SCOPE');
+  return sign(key,'recovery-receive',body);
+}
+
+export function recoveryCleanupProof(key,body){
+  requireThat(body&&body.serial,422,'LOCAL_RECOVERY_CLEANUP_SCOPE');
+  return sign(key,'recovery-clean',body);
+}
+
 export function checkActivation(certificate,authority,challenge){
   const body=verify(authority,'activation-certificate',certificate);
   for(const key of Object.keys(challenge.binding)){
