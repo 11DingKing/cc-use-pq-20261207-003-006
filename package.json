@@ -1,0 +1,16 @@
+{
+  "name": "harbor-identity",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": "22.23.4",
+    "npm": "10.9.9"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "build": "node tests/build.js",
+    "acceptance": "node tests/acceptance.js",
+    "start": "node app/main.js"
+  }
+}

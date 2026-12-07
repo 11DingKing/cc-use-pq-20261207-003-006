@@ -1,0 +1,164 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture, call, unit, shipping, invitation, activationPlan, activated, login, reject } from './fixture.js';
+import { randomSecret, sha } from '../identity/format.js';
+import { checkActivation } from '../app/parties.js';
+import { verifyActivation } from '../evidence/archive.js';
+
+test('客户邀约和设备证明共同完成唯一产权认领',async t=>{
+  const f=await fixture(t);
+  const item=await unit(f);
+  const journey=await shipping(f,[item]);
+  const invite=await invitation(f,item);
+  assert.equal(invite.row.owner,'owner');
+  assert.equal(invite.row.serial,item.identity.serial);
+  assert.equal(invite.row.expires-invite.row.createdAt,60000);
+  assert.equal(Object.hasOwn(invite.row,'secretDigest'),false);
+  await reject(()=>call(f,'owner2','invitation-get',{id:invite.row.id}),'INVITATION_UNKNOWN');
+  await reject(()=>call(f,'owner2','activation-prepare',{invitation:invite.row.id,secret:invite.secret}),'INVITATION_UNKNOWN');
+  await reject(()=>invitation(f,item,'owner2'),'INVITATION_ALREADY_OPEN');
+  const payload=await activationPlan(f,item,invite);
+  const plan=await f.clients.owner.plan('activation-complete',payload,'claim');
+  const result=await f.clients.owner.submit(plan);
+  const certificate=checkActivation(result.result.certificate,f.authority.publicKey,payload.customerProof.body);
+  assert.equal(certificate.serial,item.identity.serial);
+  assert.equal(certificate.batch,journey.receipt.id);
+  assert.equal(result.result.device.owner,'owner');
+  assert.equal(result.result.device.activation,certificate.id);
+  assert.equal(result.result.device.state,'active');
+  const readBack=await call(f,'owner','invitation-get',{id:invite.row.id});
+  assert.equal(readBack.status,'claimed');
+  assert.equal(readBack.activation,certificate.id);
+  const mine=await call(f,'owner','device-list');
+  assert.equal(mine.devices[0].owner,'owner');
+  assert.equal(mine.devices.length,1);
+  const channel=await call(f,'channel','device-get',{serial:item.identity.serial});
+  assert.equal(Object.hasOwn(channel,'owner'),false);
+  await reject(()=>invitation(f,item,'owner2'),'DEVICE_NOT_CLAIMABLE');
+  f.tick(180000);
+  const retry=await f.clients.owner.submit(plan);
+  assert.equal(retry.repeated,true);
+  assert.deepEqual(retry.result,result.result);
+  const report=await call(f,'auditor','audit-integrity');
+  assert.equal(report.activations,1);
+});
+
+test('取消旧邀请后新客户可正式认领，原等待材料仍保持原身份',async t=>{
+  const f=await fixture(t);
+  const item=await unit(f,'reallocation');
+  await shipping(f,[item]);
+  const old=await invitation(f,item,'owner');
+  const pending=await activationPlan(f,item,old,'owner');
+  const cancelled=await call(f,'channel','invitation-cancel',{id:old.row.id});
+  assert.equal(cancelled.status,'cancelled');
+  await reject(()=>call(f,'owner','activation-complete',pending),'INVITATION_NOT_OPEN');
+  const next=await invitation(f,item,'owner2');
+  const payload=await activationPlan(f,item,next,'owner2');
+  const claim=await call(f,'owner2','activation-complete',payload);
+  assert.equal(claim.device.owner,'owner2');
+  assert.equal(claim.certificate.body.invitation,next.row.id);
+  const requests=await call(f,'channel','invitation-list',{serial:item.identity.serial});
+  assert.equal(requests.invitations.length,2);
+  assert.equal(requests.invitations.find(row=>row.id===old.row.id).status,'cancelled');
+  assert.equal(requests.invitations.find(row=>row.id===next.row.id).status,'claimed');
+  const first=await call(f,'owner','device-list');
+  assert.equal(first.devices.length,0);
+  const second=await call(f,'owner2','device-list');
+  assert.equal(second.devices.length,1);
+});
+
+test('邀请截止为开区间，确认时仍要核对有效性',async t=>{
+  const f=await fixture(t);
+  const item=await unit(f,'expiry');
+  await shipping(f,[item]);
+  const invite=await invitation(f,item);
+  const pending=await activationPlan(f,item,invite);
+  f.tick(60000);
+  await reject(()=>call(f,'owner','activation-complete',pending),'INVITATION_NOT_OPEN');
+  const current=await call(f,'owner','invitation-list');
+  assert.equal(current.invitations[0].status,'expired');
+  assert.equal(current.invitations[0].claimedAt,null);
+  const state=await call(f,'channel','device-get',{serial:item.identity.serial});
+  assert.equal(state.state,'received');
+  const fresh=await invitation(f,item,'owner');
+  assert.notEqual(fresh.row.id,invite.row.id);
+  const result=await call(f,'owner','activation-complete',await activationPlan(f,item,fresh));
+  assert.equal(result.device.state,'active');
+});
+
+test('两个并行的确认同一邀请只能形成一个实际产权登记',async t=>{
+  const f=await fixture(t);
+  const item=await unit(f,'parallel');
+  await shipping(f,[item]);
+  const invite=await invitation(f,item);
+  const a=await activationPlan(f,item,invite);
+  const b=await activationPlan(f,item,invite);
+  const settled=await Promise.allSettled([
+    call(f,'owner','activation-complete',a,'confirmA'),
+    call(f,'owner','activation-complete',b,'confirmB')
+  ]);
+  assert.equal(settled.filter(row=>row.status==='fulfilled').length,1);
+  const rejected=settled.find(row=>row.status==='rejected');
+  assert.equal(rejected.reason.code,'INVITATION_NOT_OPEN');
+  const saved=settled.find(row=>row.status==='fulfilled').value;
+  const record=await call(f,'owner','device-get',{serial:item.identity.serial});
+  assert.equal(record.activation,saved.certificate.body.id);
+  const events=await call(f,'auditor','audit-subject',{serial:item.identity.serial});
+  assert.equal(events.events.filter(row=>row.kind==='device.activated').length,1);
+});
+
+test('售后冻结推进认证代数，解除冻结不会恢复旧会话',async t=>{
+  const f=await fixture(t);
+  const active=await activated(f,'repair');
+  const serial=active.item.identity.serial;
+  const session=await login(f,active);
+  const scope='registration';
+  const read={certificate:session.certificate,scope,request:'before'};
+  const before=await call(f,'owner','session-read',read);
+  assert.equal(before.data.serial,serial);
+  const freeze=await call(f,'owner','service-open',{serial,reason:'inspection requested'});
+  assert.equal(freeze.device.owner,'owner');
+  assert.equal(freeze.device.state,'frozen');
+  assert.equal(freeze.device.generation,2);
+  const closed=await call(f,'owner','session-get',{id:session.certificate.body.id});
+  assert.equal(closed.state,'superseded');
+  await reject(()=>call(f,'owner','session-read',{...read,request:'during'}),'DEVICE_NOT_ACTIVE');
+  await reject(()=>call(f,'owner','session-prepare',{serial,scope}),'DEVICE_NOT_ACTIVE');
+  await reject(()=>call(f,'owner2','service-open',{serial,reason:'other'}),'DEVICE_UNKNOWN');
+  await reject(()=>call(f,'owner','service-resolve',{id:freeze.case.id,disposition:'clear',note:'check completed'}),'ROLE_MISMATCH');
+  const recovery=await call(f,'support','service-resolve',{id:freeze.case.id,disposition:'clear',note:'inspection complete'});
+  assert.equal(recovery.case.state,'cleared');
+  assert.equal(recovery.device.generation,3);
+  assert.equal(recovery.device.activation,active.activation.certificate.body.id);
+  await reject(()=>call(f,'owner','session-read',{...read,request:'after'}),'SESSION_SUPERSEDED',410);
+  const newTicket=await login(f,active,'service-status');
+  const current=await call(f,'owner','session-read',{certificate:newTicket.certificate,scope:'service-status',request:'new'});
+  assert.equal(current.data.state,'active');
+  assert.equal(current.data.generation,3);
+  assert.equal(current.data.lastCase.state,'cleared');
+  assert.equal(current.data.lastCase.resolvedBy,'support');
+  assert.equal(current.data.lastCase.note,'inspection complete');
+  const summary=await call(f,'owner','service-get',{id:freeze.case.id});
+  assert.equal(Object.hasOwn(summary,'disposition'),false);
+  const report=await call(f,'auditor','audit-integrity');
+  assert.equal(report.sessions,2);
+});
+
+test('设备永久退役后保留原所有者档案但不能恢复会话',async t=>{
+  const f=await fixture(t);
+  const active=await activated(f,'retired');
+  const old=await login(f,active);
+  const frozen=await call(f,'owner','service-open',{serial:'retired',reason:'end of service'});
+  const disposition=await call(f,'support','service-resolve',{id:frozen.case.id,disposition:'retire',note:'closed'});
+  assert.equal(disposition.device.state,'retired');
+  assert.equal(disposition.device.owner,'owner');
+  await reject(()=>call(f,'owner','session-prepare',{serial:'retired',scope:'registration'}),'DEVICE_NOT_ACTIVE');
+  await reject(()=>call(f,'support','service-resolve',{id:frozen.case.id,disposition:'clear',note:'closed'}),'SERVICE_STATE');
+  const audit=await call(f,'auditor','audit-activation',{serial:'retired'});
+  const trust={ownerKey:f.keys.owner.publicKey,factoryKey:f.keys.factory.publicKey,channelKey:f.keys.channel.publicKey};
+  const verified=verifyActivation(audit,f.authority.publicKey,trust);
+  assert.equal(verified.owner,'owner');
+  assert.equal(verified.status,'historically_verified');
+  const state=await call(f,'owner','session-get',{id:old.certificate.body.id});
+  assert.equal(state.state,'superseded');
+});

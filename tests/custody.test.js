@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture, call, unit, shipping, invitation, reject, activationPlan } from './fixture.js';
+import { dispatchProof, custodyProof } from '../app/parties.js';
+import { sha } from '../identity/format.js';
+
+test('完整单据在检验、承运和渠道验收之间保持设备身份',async t=>{
+  const f=await fixture(t);
+  const one=await unit(f,'p02');
+  const two=await unit(f,'p01');
+  const draft=await call(f,'factory','batch-create',{id:'lot',market:'EU',channel:'channel',serials:['p02','p01']});
+  assert.deepEqual(draft.manifest.devices.map(row=>row.serial),['p01','p02']);
+  assert.equal(draft.digest,sha(draft.manifest));
+  assert.equal(draft.manifest.devices[0].publicKey,two.key.publicKey);
+  assert.equal(draft.manifest.devices[1].qualityBy,'quality');
+  const before=await call(f,'factory','device-get',{serial:'p01'});
+  assert.equal(before.state,'qualified');
+  assert.equal(before.batch,'lot');
+  await reject(()=>invitation(f,two),'DEVICE_NOT_CLAIMABLE');
+  const proof=dispatchProof(f.keys.factory.privateKey,draft);
+  const loaded=await call(f,'factory','batch-dispatch',{id:'lot',proof});
+  assert.equal(loaded.dispatchedAt,f.time());
+  const view=await call(f,'channel','device-get',{serial:'p01'});
+  assert.equal(view.state,'in_transit');
+  assert.equal(view.custodian,null);
+  assert.equal(Object.hasOwn(view,'owner'),false);
+  const receivedProof=custodyProof(f.keys.channel.privateKey,loaded,['p01','p02'],f.authority.publicKey);
+  const received=await call(f,'channel','batch-receive',{id:'lot',serials:['p02','p01'],proof:receivedProof});
+  assert.equal(received.receivedAt,f.time());
+  const stock=await call(f,'channel','device-list',{state:'received'});
+  assert.equal(stock.devices.length,2);
+  assert(stock.devices.every(item=>item.custodian==='channel'));
+  const nextInvite=await invitation(f,one);
+  assert.equal(nextInvite.row.status,'open');
+  assert.equal(nextInvite.row.serial,'p02');
+  const audit=await call(f,'auditor','audit-subject',{serial:'p02'});
+  assert.deepEqual(audit.shipment.map(event=>event.kind),['batch.created','batch.dispatched','batch.received']);
+});
+
+test('多货件接收全量原子性：差异单据需补齐，未接收者不能激活',async t=>{
+  const f=await fixture(t);
+  const first=await unit(f,'serialA');
+  const second=await unit(f,'serialB');
+  const draft=await call(f,'factory','batch-create',{id:'box',market:'EU',channel:'channel',serials:['serialA','serialB']});
+  const sent=await call(f,'factory','batch-dispatch',{id:'box',proof:dispatchProof(f.keys.factory.privateKey,draft)});
+  assert.throws(()=>custodyProof(f.keys.channel.privateKey,sent,['serialA'],f.authority.publicKey),
+    {code:'LOCAL_MANIFEST_MISMATCH'});
+  const pending=await call(f,'channel','batch-get',{id:'box'});
+  assert.equal(pending.receivedAt,null);
+  await reject(()=>invitation(f,first),'DEVICE_NOT_CLAIMABLE');
+  await reject(()=>invitation(f,second),'DEVICE_NOT_CLAIMABLE');
+  const proper=custodyProof(f.keys.channel.privateKey,sent,['serialB','serialA'],f.authority.publicKey);
+  const plan=await f.clients.channel.plan('batch-receive',{id:'box',serials:['serialB','serialA'],proof:proper},'receiving');
+  const [a,b]=await Promise.all([f.clients.channel.submit(plan),f.clients.channel.submit(plan)]);
+  assert.equal(Number(a.repeated)+Number(b.repeated),1);
+  assert.deepEqual(a.result,b.result);
+  const batches=await call(f,'channel','batch-list',{status:'received'});
+  assert.equal(batches.batches.length,1);
+  assert.equal(batches.batches[0].id,'box');
+  const inventory=await call(f,'channel','device-list');
+  assert.equal(inventory.devices.length,2);
+  assert(inventory.devices.every(row=>row.state==='received'));
+});
+
+test('不同区域货批不混装、已经分配的设备不重复出货',async t=>{
+  const f=await fixture(t);
+  const europe=await unit(f,'eu','EU');
+  const north=await unit(f,'na','NA');
+  await reject(()=>call(f,'factory','batch-create',{id:'bad1',market:'EU',channel:'channel2',serials:['eu']}),'MARKET_MISMATCH');
+  await reject(()=>call(f,'factory','batch-create',{id:'bad2',market:'EU',channel:'channel',serials:['eu','na']}),'DEVICE_BATCH_SCOPE');
+  const free=await call(f,'factory','device-get',{serial:'eu'});
+  assert.equal(free.batch,null);
+  const first=await shipping(f,[europe],'europe');
+  assert.equal(first.receipt.channel,'channel');
+  await reject(()=>call(f,'factory','batch-create',{id:'bad3',market:'EU',channel:'channel',serials:['eu']}),'DEVICE_NOT_AVAILABLE');
+  const second=await shipping(f,[north],'north','channel2');
+  assert.equal(second.receipt.channel,'channel2');
+  const pe=await call(f,'channel','device-list');
+  const pn=await call(f,'channel2','device-list');
+  assert.deepEqual(pe.devices.map(row=>row.serial),['eu']);
+  assert.deepEqual(pn.devices.map(row=>row.serial),['na']);
+  await reject(()=>call(f,'channel2','batch-get',{id:'europe'}),'BATCH_UNKNOWN');
+  await reject(()=>invitation(f,europe,'owner','channel2'),'DEVICE_NOT_CLAIMABLE');
+});
+
+test('渠道停用后暂停未完成激活，另一区域物流仍可继续',async t=>{
+  const f=await fixture(t);
+  const first=await unit(f,'first');
+  const second=await unit(f,'second','NA');
+  await shipping(f,[first],'sent');
+  const invite=await invitation(f,first);
+  const pending=await activationPlan(f,first,invite);
+  await call(f,'admin','person-disable',{id:'channel',reason:'authorization paused'});
+  await reject(()=>call(f,'owner','activation-complete',pending),'PERSON_DISABLED');
+  const row=await call(f,'auditor','device-get',{serial:'first'});
+  assert.equal(row.state,'received');
+  assert.equal(row.owner,null);
+  assert.equal(row.activation,null);
+  const shipment=await shipping(f,[second],'other','channel2');
+  assert.equal(shipment.receipt.channel,'channel2');
+  const approved=await invitation(f,second,'owner2','channel2');
+  assert.equal(approved.row.status,'open');
+  const audit=await call(f,'auditor','audit-integrity');
+  assert.equal(audit.devices,2);
+  assert.equal(audit.activations,0);
+});
